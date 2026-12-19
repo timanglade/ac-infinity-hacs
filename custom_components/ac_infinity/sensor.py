@@ -41,10 +41,10 @@ async def async_setup_entry(
     @callback
     def discover_probes() -> None:
         for probe in probes(data.device.state):
-            if probe.index not in seen:
-                seen.add(probe.index)
+            if probe.port not in seen:
+                seen.add(probe.port)
                 async_add_entities(
-                    cls(data.coordinator, data.device, entry.title, probe.index)
+                    cls(data.coordinator, data.device, entry.title, probe.port)
                     for cls in (
                         ProbeTemperatureSensor,
                         ProbeHumiditySensor,
@@ -142,7 +142,7 @@ class VpdSensor(ACInfinitySensor):
 
 
 class _ProbeSensor:
-    """External probe reading; unavailable while the probe is unplugged."""
+    """External probe reading by sensor port; unavailable while it is unplugged."""
 
     _key: str
     _label: str
@@ -152,15 +152,15 @@ class _ProbeSensor:
         coordinator: ACInfinityDataUpdateCoordinator,
         device: ACInfinityController,
         name: str,
-        index: int,
+        port: int,
     ) -> None:
-        self._index = index
+        self._port = port
         super().__init__(coordinator, device, name)
 
     @property
     def _probe(self) -> ProbeReading | None:
         return next(
-            (p for p in probes(self._device.state) if p.index == self._index), None
+            (p for p in probes(self._device.state) if p.port == self._port), None
         )
 
     @property
@@ -169,11 +169,13 @@ class _ProbeSensor:
 
     @property
     def name(self) -> str:
-        return f"{self._name} Probe {self._index} {self._label}"
+        return f"{self._name} Port {self._port} Probe {self._label}"
 
     @property
     def unique_id(self) -> str:
-        return f"{self._device.address}_probe{self._index}_{self._key}"
+        # Not the old position-based "_probe{n}_" IDs: those moved between
+        # probes whenever one was unplugged.
+        return f"{self._device.address}_port_{self._port}_probe_{self._key}"
 
     @callback
     def _async_update_attrs(self) -> None:

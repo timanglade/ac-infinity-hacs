@@ -12,9 +12,10 @@ of sensor groups. Port records start at byte 15 and are 12 bytes each:
 ``id, raw_type(2), load_id(2), kind, level/fault, ...`` using the AI family's
 field meanings; port 0 is the unit itself. The configured mode only comes from
 GET (tag 16); see ``_decode_port``. Sensor groups follow: each
-is ``kind, index, count`` then ``count`` four-byte records ``id, flags, int16``.
-Group index 0 is the built-in sensor; an external probe adds a group (seen as
-kind 6, index 1). Record IDs and accuracy flags follow the library's AI
+is ``port, position, count`` then ``count`` four-byte records ``id, flags,
+int16``. Port 0, position 0 is the built-in sensor; each external probe adds a
+group carrying the sensor port it is plugged into (3-6 seen). Positions are
+renumbered 1..n whenever a probe is unplugged, so probes are keyed by port. Record IDs and accuracy flags follow the library's AI
 conventions (0/1 temperature F/C, 2 humidity, 3 VPD). Captured from one unit,
 software revision 1.0.49, with a fan on port 1 and a probe attached:
 
@@ -72,10 +73,9 @@ PROFILE = ProtocolProfile(
 
 @dataclass(frozen=True)
 class ProbeReading:
-    """One external probe's readings, keyed by its group index."""
+    """One external probe's readings, keyed by the port it is plugged into."""
 
-    index: int
-    kind: int
+    port: int
     tmp: float | None = None
     hum: float | None = None
     vpd: float | None = None
@@ -152,24 +152,26 @@ def parse_telemetry(data: bytes | bytearray, state: DeviceInfo) -> DeviceInfo:
         offset += PORT_RECORD_SIZE
     builtin = {"tmp": None, "hum": None, "vpd": None}
     found: list[ProbeReading] = []
-    indexes: set[int] = set()
+    positions: set[int] = set()
+    group_ports: set[int] = set()
     for _ in range(data[12]):
         if offset + 3 > len(data):
             raise ValueError("Invalid Cloudcom 6 sensor groups")
-        kind, index, count = data[offset : offset + 3]
-        if index in indexes:
+        port, position, count = data[offset : offset + 3]
+        if position in positions or port in group_ports:
             raise ValueError("Duplicate Cloudcom 6 sensor group")
-        indexes.add(index)
+        positions.add(position)
+        group_ports.add(port)
         offset += 3
         end = offset + count * SENSOR_RECORD_SIZE
         if end > len(data):
             raise ValueError("Invalid Cloudcom 6 sensor count")
         readings = _decode_records(data[offset:end])
         offset = end
-        if index == 0:
+        if position == 0:
             builtin.update(readings)
         else:
-            found.append(ProbeReading(index, kind, **readings))
+            found.append(ProbeReading(port, **readings))
     if offset != len(data):
         raise ValueError("Invalid Cloudcom 6 sensor groups")
     if not isinstance(state, Cloudcom6Info):

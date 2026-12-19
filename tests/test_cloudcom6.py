@@ -23,7 +23,7 @@ FRAME = bytes.fromhex(
     "1eff02091400231080000001010000000000ffff00000001f0000000000300601afe02601aea0360004b"
 )
 # Same unit with an external probe: built-in 69.19 F, 68.69 %, 0.76 kPa;
-# probe (kind 6, index 1) 68.30 F, 56.60 %, 1.03 kPa.
+# probe (port 6, position 1) 68.30 F, 56.60 %, 1.03 kPa.
 FRAME_PROBE = bytes.fromhex(
     "1eff02091400321080000001020000000000ffff00000001f0000000000300601b0702601ad5"
     "0360004c06010300601aae0260161c03600067"
@@ -33,6 +33,19 @@ FRAME_PROBE = bytes.fromhex(
 FRAME_FAN = bytes.fromhex(
     "1eff020914003e1080000002020100000000ffff00000001f000000113cdffff00000201fc48"
     "0300000300611b5802621acc0366004f06010300601ac20260163003600067"
+)
+# Probes on ports 3-6 (positions 1-4); port 4: 66.40 F, 55.60 %, 0.98 kPa.
+FRAME_FOUR_PROBES = bytes.fromhex(
+    "1eff020914005f10a0000001050000000000ffff00000001f0000000000300701c2a026818f6"
+    "0370006103010300601a18026014c803600068040203006019f0026015b80360006205030300"
+    "601a900260141e0360007106040300601b4e026013ba0360007c"
+)
+# Port 3 unplugged a few minutes later: port 4 moves to position 1 (65.69 F,
+# 56.50 %), port 5 to 2 and port 6 to 3.
+FRAME_PORT3_UNPLUGGED = bytes.fromhex(
+    "1eff020914005010a0000001040000000000ffff00000001f0000000000300701c1602681810"
+    "03700067040103007019a9027016120368005e05020300601a2c026014320360006d06030300"
+    "601a710260139c03600073"
 )
 # GET tags 16-23 for port 1, sequence 10: the reply's command word is 14 01.
 GET_PORT1 = bytes.fromhex("a500000a000acab200011011121314151617ff01ff2b")
@@ -168,7 +181,7 @@ def test_external_probe_is_a_separate_reading_set(cc6):
             pytest.approx(0.76),
         )
         (probe,) = cc6.probes(state)
-        assert (probe.index, probe.kind) == (1, 6)
+        assert probe.port == 6
         assert (probe.tmp, probe.hum, probe.vpd) == (
             pytest.approx(20.17),
             pytest.approx(56.6),
@@ -203,14 +216,14 @@ def test_probe_entities_appear_with_the_probe(cc6, entities):  # noqa: F811
         listener()
     probe_entities = added[3:]
     assert [e.unique_id for e in probe_entities] == [
-        "00:11:22:33:44:55_probe1_tmp",
-        "00:11:22:33:44:55_probe1_hum",
-        "00:11:22:33:44:55_probe1_vpd",
+        "00:11:22:33:44:55_port_6_probe_tmp",
+        "00:11:22:33:44:55_port_6_probe_hum",
+        "00:11:22:33:44:55_port_6_probe_vpd",
     ]
     assert [e.name for e in probe_entities] == [
-        "Test Probe 1 Temperature",
-        "Test Probe 1 Humidity",
-        "Test Probe 1 VPD",
+        "Test Port 6 Probe Temperature",
+        "Test Port 6 Probe Humidity",
+        "Test Port 6 Probe VPD",
     ]
     assert [e._attr_native_value for e in probe_entities] == [
         pytest.approx(20.17),
@@ -224,6 +237,36 @@ def test_probe_entities_appear_with_the_probe(cc6, entities):  # noqa: F811
         entity._async_update_attrs()
         assert not entity.available
         assert entity._attr_native_value is None
+
+
+def test_probes_keep_their_port_when_another_is_unplugged(cc6, entities):  # noqa: F811
+    state = cc6.parse_telemetry(FRAME_FOUR_PROBES, DeviceInfo(64, "C-CB3AA", 20))
+    assert [p.port for p in cc6.probes(state)] == [3, 4, 5, 6]
+    assert cc6.probes(state)[1].hum == pytest.approx(55.6)
+
+    state = cc6.parse_telemetry(FRAME_PORT3_UNPLUGGED, state)
+    assert [p.port for p in cc6.probes(state)] == [4, 5, 6]
+    assert cc6.probes(state)[0].hum == pytest.approx(56.5)
+
+    sensor = entities["sensor"]
+    entry, listeners = make_entry(64)
+    device = entry.runtime_data.device
+    device.state = cc6.parse_telemetry(FRAME_FOUR_PROBES, DeviceInfo(64, "C-CB3AA", 20))
+    added = []
+    asyncio.run(sensor.async_setup_entry(None, entry, lambda e: added.extend(e)))
+    humidity = {e.unique_id: e for e in added if e.unique_id.endswith("_probe_hum")}
+    assert sorted(humidity) == [
+        f"00:11:22:33:44:55_port_{port}_probe_hum" for port in (3, 4, 5, 6)
+    ]
+    device.state = cc6.parse_telemetry(FRAME_PORT3_UNPLUGGED, device.state)
+    for listener in listeners:
+        listener()
+    assert len(added) == 3 + 4 * 3  # no new entities for the shifted probes
+    for entity in humidity.values():
+        entity._async_update_attrs()
+    port3, port4 = (humidity[f"00:11:22:33:44:55_port_{p}_probe_hum"] for p in (3, 4))
+    assert not port3.available and port3._attr_native_value is None
+    assert port4.available and port4._attr_native_value == pytest.approx(56.5)
 
 
 def test_fan_port_is_an_output_and_keeps_its_configured_mode(cc6):
@@ -332,7 +375,7 @@ def test_duplicate_sensor_group_is_rejected_and_keeps_good_state(cc6):
         controller = make_controller()
         controller._notification_handler(None, bytearray(FRAME_PROBE))
         bad = bytearray(FRAME_PROBE)
-        bad[43] = 0  # probe group index 1 -> 0, duplicating the built-in group
+        bad[43] = 0  # probe group position 1 -> 0, duplicating the built-in group
         with pytest.raises(ValueError, match="Duplicate"):
             cc6.parse_telemetry(bad, controller.state)
         controller._notification_handler(None, bad)
